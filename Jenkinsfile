@@ -175,6 +175,8 @@ pipeline {
                     docker run -d \
                         --name kanban-dashboard \
                         --restart unless-stopped \
+                        --memory=256m \
+                        --cpus=0.5 \
                         -p 8081:8080 \
                         "$NEW_IMAGE"
 
