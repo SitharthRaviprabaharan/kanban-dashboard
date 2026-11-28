@@ -214,7 +214,7 @@ pipeline {
 
                     # Validate HTTP response
                     if ! curl --fail --silent --show-error \
-                        http://127.0.0.1:9999/ >/dev/null; then
+                        http://127.0.0.1:8081/ >/dev/null; then
 
                         echo "ERROR: HTTP validation failed."
 
