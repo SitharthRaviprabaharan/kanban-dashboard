@@ -8,6 +8,7 @@ pipeline {
 
     stages {
 
+        // Stage 1: Checkout source code
         stage('Checkout') {
             steps {
                 echo 'Checking out source code from GitHub'
@@ -15,6 +16,7 @@ pipeline {
             }
         }
 
+        // Stage 2: Build Docker image
         stage('Build Docker Image') {
             steps {
                 echo 'Building Docker image'
@@ -28,6 +30,7 @@ pipeline {
             }
         }
 
+        // Stage 3: Push image to Docker Hub
         stage('Push to Docker Hub') {
             steps {
                 echo 'Pushing Docker image to Docker Hub'
@@ -43,6 +46,7 @@ pipeline {
                         set +x
 
                         export DOCKER_CONFIG="$(mktemp -d)"
+
                         trap 'docker logout >/dev/null 2>&1 || true; rm -rf "$DOCKER_CONFIG"' EXIT
 
                         echo "$DOCKERHUB_TOKEN" | docker login \
@@ -56,6 +60,7 @@ pipeline {
             }
         }
 
+        // Stage 4: Deploy application to EC2 with automatic rollback
         stage('Deploy to EC2') {
             steps {
                 echo 'Deploying application to EC2'
@@ -65,62 +70,121 @@ pipeline {
 
                     NEW_IMAGE="${IMAGE_NAME}:${BUILD_NUMBER}"
                     OLD_CONTAINER="kanban-dashboard-rollback-${BUILD_NUMBER}"
+
                     OLD_RENAMED=false
-                    NEW_STARTED=false
+                    DEPLOYMENT_COMMITTED=false
 
                     rollback() {
-                        echo "Deployment failed. Attempting rollback..."
+                        EXIT_CODE=$?
+                        trap - EXIT
 
-                        docker rm -f kanban-dashboard >/dev/null 2>&1 || true
+                        if [ "$EXIT_CODE" -ne 0 ] && \
+                           [ "$DEPLOYMENT_COMMITTED" != "true" ]; then
 
-                        if [ "$OLD_RENAMED" = "true" ]; then
-                            docker rename "$OLD_CONTAINER" kanban-dashboard
-                            docker start kanban-dashboard
+                            echo "Deployment failed. Attempting rollback..."
+
+                            if [ "$OLD_RENAMED" = "true" ]; then
+
+                                # Remove failed or partially created replacement
+                                if docker inspect kanban-dashboard \
+                                    >/dev/null 2>&1; then
+
+                                    echo "Removing failed deployment..."
+
+                                    docker rm -f kanban-dashboard \
+                                        >/dev/null 2>&1 || true
+                                fi
+
+                                # Restore previous application
+                                if docker inspect "$OLD_CONTAINER" \
+                                    >/dev/null 2>&1; then
+
+                                    echo "Restoring previous application..."
+
+                                    docker rename "$OLD_CONTAINER" kanban-dashboard
+
+                                    docker start kanban-dashboard
+
+                                    echo "Previous application restored."
+
+                                else
+                                    echo "ERROR: Previous container not found!"
+                                fi
+
+                            else
+
+                                # Restart original container if it was stopped
+                                if docker inspect kanban-dashboard \
+                                    >/dev/null 2>&1; then
+
+                                    ORIGINAL_STATUS=$(docker inspect \
+                                        --format='{{.State.Running}}' \
+                                        kanban-dashboard)
+
+                                    if [ "$ORIGINAL_STATUS" = "false" ]; then
+
+                                        echo "Restarting original application..."
+
+                                        docker start kanban-dashboard
+                                    fi
+                                fi
+                            fi
                         fi
+
+                        exit "$EXIT_CODE"
                     }
 
+                    # Register automatic rollback on unsuccessful exit
+                    trap rollback EXIT
+
                     echo "Pulling image: $NEW_IMAGE"
+
                     docker pull "$NEW_IMAGE"
 
-                    if ! docker inspect kanban-dashboard >/dev/null 2>&1; then
+                    # Verify existing application
+                    if ! docker inspect kanban-dashboard \
+                        >/dev/null 2>&1; then
+
                         echo "ERROR: Existing application container not found."
                         exit 1
                     fi
 
-                    if docker inspect "$OLD_CONTAINER" >/dev/null 2>&1; then
+                    # Prevent rollback container name conflicts
+                    if docker inspect "$OLD_CONTAINER" \
+                        >/dev/null 2>&1; then
+
                         echo "ERROR: Rollback container name already exists."
                         exit 1
                     fi
 
+                    # Stop existing application
                     echo "Stopping existing application..."
-                    if ! docker stop kanban-dashboard; then
-                        exit 1
-                    fi
 
-                    if ! docker rename kanban-dashboard "$OLD_CONTAINER"; then
-                        docker start kanban-dashboard || true
-                        exit 1
-                    fi
+                    docker stop kanban-dashboard
+
+                    # Preserve previous container
+                    echo "Renaming existing container..."
+
+                    docker rename kanban-dashboard "$OLD_CONTAINER"
 
                     OLD_RENAMED=true
 
+                    # Start new application
                     echo "Starting new application..."
-                    if ! docker run -d \
+
+                    docker run -d \
                         --name kanban-dashboard \
                         --restart unless-stopped \
                         -p 8081:8080 \
-                        "$NEW_IMAGE"; then
-                        rollback
-                        exit 1
-                    fi
+                        "$NEW_IMAGE"
 
-                    NEW_STARTED=true
-
+                    # Wait for Docker health check
                     echo "Waiting for Docker health check..."
 
                     HEALTHY=false
 
                     for attempt in $(seq 1 24); do
+
                         STATUS=$(docker inspect \
                             --format='{{.State.Health.Status}}' \
                             kanban-dashboard 2>/dev/null || echo "missing")
@@ -132,32 +196,50 @@ pipeline {
                             break
                         fi
 
-                        if [ "$STATUS" = "unhealthy" ] || [ "$STATUS" = "missing" ]; then
+                        if [ "$STATUS" = "unhealthy" ] || \
+                           [ "$STATUS" = "missing" ]; then
                             break
                         fi
 
                         sleep 5
                     done
 
-                    if [ "$HEALTHY" = "true" ] && \
-                       curl --fail --silent --show-error \
-                       http://127.0.0.1:8081/ >/dev/null; then
+                    # Validate Docker health
+                    if [ "$HEALTHY" != "true" ]; then
 
-                        echo "New application is healthy."
-                        docker rm "$OLD_CONTAINER"
-                        echo "Deployment completed successfully!"
+                        echo "ERROR: Docker health check failed."
 
-                    else
-                        echo "ERROR: Application health validation failed."
-                        rollback
                         exit 1
                     fi
+
+                    # Validate HTTP response
+                    if ! curl --fail --silent --show-error \
+                        http://127.0.0.1:8081/ >/dev/null; then
+
+                        echo "ERROR: HTTP validation failed."
+
+                        exit 1
+                    fi
+
+                    echo "New application is healthy."
+
+                    # Mark deployment successful after validation
+                    DEPLOYMENT_COMMITTED=true
+
+                    # Remove previous container
+                    echo "Removing previous container..."
+
+                    docker rm "$OLD_CONTAINER" || \
+                        echo "WARNING: Previous container cleanup failed."
+
+                    echo "Deployment completed successfully!"
                 '''
             }
         }
     }
 
     post {
+
         success {
             echo 'SUCCESS: Docker image built, pushed and deployed!'
         }
